@@ -364,23 +364,47 @@ func (pp *PhotoProcessor) buildExistingPhotosIndex() error {
 	if err != nil {
 		return err
 	}
-
 	total := len(existingFiles)
-	for i, filePath := range existingFiles {
-		if (i+1)%100 == 0 || i+1 == total {
-			pp.logToConsole(fmt.Sprintf("Indexing existing photos: %d/%d", i+1, total))
-		}
+	workerCount := 8 // Number of concurrent hashers
+	fileCh := make(chan string, workerCount)
+	doneCh := make(chan struct{})
+	var wg sync.WaitGroup
 
-		hash, err := pp.getFileHash(filePath)
-		if err != nil {
-			pp.logToConsole(fmt.Sprintf("Error hashing %s: %v", filePath, err))
-			continue
-		}
-
-		pp.hashMutex.Lock()
-		pp.existingHashes[hash] = true
-		pp.hashMutex.Unlock()
+	// Worker goroutines
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for filePath := range fileCh {
+				hash, err := pp.getFileHash(filePath)
+				if err == nil {
+					pp.hashMutex.Lock()
+					pp.existingHashes[hash] = true
+					pp.hashMutex.Unlock()
+				} else {
+					pp.logToConsole(fmt.Sprintf("Error hashing %s: %v", filePath, err))
+				}
+			}
+		}()
 	}
+
+	// Feed files to workers
+	go func() {
+		for i, filePath := range existingFiles {
+			if (i+1)%100 == 0 || i+1 == total {
+				pp.logToConsole(fmt.Sprintf("Indexing existing photos: %d/%d", i+1, total))
+			}
+			fileCh <- filePath
+		}
+		close(fileCh)
+	}()
+
+	// Wait for workers to finish
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	<-doneCh
 
 	pp.logMessage(fmt.Sprintf("Indexed %d existing photos", len(pp.existingHashes)))
 	return nil
