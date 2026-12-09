@@ -530,7 +530,7 @@ func (pp *PhotoProcessor) Process() error {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Extract all archives, track successful ones
+	// Extract all archives, track successful ones (sequential)
 	successfulArchives := []string{}
 	for _, archive := range archives {
 		if err := pp.extractArchive(archive, tempDir); err != nil {
@@ -551,7 +551,6 @@ func (pp *PhotoProcessor) Process() error {
 
 	if len(photoFiles) == 0 {
 		pp.logMessage("No photo files found in archives!")
-		// Only move successfully extracted archives to done folder
 		if len(successfulArchives) > 0 {
 			if err := pp.moveArchivesToDone(successfulArchives); err != nil {
 				pp.logMessage(fmt.Sprintf("Error moving archives: %v", err))
@@ -565,14 +564,13 @@ func (pp *PhotoProcessor) Process() error {
 		return err
 	}
 
-	// Copy new photos
+	// Copy new photos (sequential)
 	pp.logMessage(fmt.Sprintf("Copying new photos to %s...", pp.allPhotosDir))
 	copiedCount, err := pp.copyNewPhotos(photoFiles)
 	if err != nil {
 		return err
 	}
 
-	// Only move successfully extracted archives to done folder
 	if len(successfulArchives) > 0 {
 		if err := pp.moveArchivesToDone(successfulArchives); err != nil {
 			pp.logMessage(fmt.Sprintf("Error moving archives: %v", err))
@@ -593,7 +591,6 @@ func (pp *PhotoProcessor) Process() error {
 	return nil
 }
 
-// ProcessWithFlags allows specifying an archive directory and/or specific archive paths
 func (pp *PhotoProcessor) ProcessWithFlags(archiveDir string, archivePaths []string) error {
 	pp.logSeparator()
 	pp.logMessage("Google Photos Export Processor - Session Started")
@@ -629,53 +626,51 @@ func (pp *PhotoProcessor) ProcessWithFlags(archiveDir string, archivePaths []str
 		pp.logMessage(fmt.Sprintf("  - %s", filepath.Base(archive)))
 	}
 
-	tempDir := filepath.Join(pp.scriptDir, "temp_extraction")
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		return err
-	}
-	defer os.RemoveAll(tempDir)
-
-	successfulArchives := []string{}
-	for _, archive := range archives {
-		if err := pp.extractArchive(archive, tempDir); err != nil {
-			pp.logToConsole(fmt.Sprintf("Error extracting %s: %v", archive, err))
-			continue
-		}
-		successfulArchives = append(successfulArchives, archive)
-	}
-
-	pp.logMessage("Scanning for photo files...")
-	photoFiles, err := pp.findPhotoFiles(tempDir)
-	if err != nil {
-		return err
-	}
-
-	pp.logMessage(fmt.Sprintf("Found %d photo/video files", len(photoFiles)))
-
-	if len(photoFiles) == 0 {
-		pp.logMessage("No photo files found in archives!")
-		if len(successfulArchives) > 0 {
-			if err := pp.moveArchivesToDone(successfulArchives); err != nil {
-				pp.logMessage(fmt.Sprintf("Error moving archives: %v", err))
-			}
-		}
-		return nil
-	}
-
+	// Build the duplicate index once, before processing any archive.
 	if err := pp.buildExistingPhotosIndex(); err != nil {
 		return err
 	}
 
-	pp.logMessage(fmt.Sprintf("Copying new photos to %s...", pp.allPhotosDir))
-	copiedCount, err := pp.copyNewPhotos(photoFiles)
-	if err != nil {
-		return err
-	}
+	totalCopied := 0
+	totalSkipped := 0
 
-	if len(successfulArchives) > 0 {
-		if err := pp.moveArchivesToDone(successfulArchives); err != nil {
-			pp.logMessage(fmt.Sprintf("Error moving archives: %v", err))
+	// Process each archive in its own temp directory so identical relative
+	// paths in different archives can never overwrite each other.
+	for idx, archive := range archives {
+		tempDir := filepath.Join(pp.scriptDir, fmt.Sprintf("temp_extraction_%d", idx))
+		os.RemoveAll(tempDir)
+		if err := os.MkdirAll(tempDir, 0755); err != nil {
+			return err
 		}
+
+		if err := pp.extractArchive(archive, tempDir); err != nil {
+			pp.logToConsole(fmt.Sprintf("Error extracting %s: %v", archive, err))
+			os.RemoveAll(tempDir)
+			continue
+		}
+
+		photoFiles, err := pp.findPhotoFiles(tempDir)
+		if err != nil {
+			os.RemoveAll(tempDir)
+			return err
+		}
+		pp.logMessage(fmt.Sprintf("Found %d photo/video files in %s", len(photoFiles), filepath.Base(archive)))
+
+		if len(photoFiles) > 0 {
+			pp.logMessage(fmt.Sprintf("Copying new photos to %s...", pp.allPhotosDir))
+			copied, err := pp.copyNewPhotos(photoFiles)
+			if err != nil {
+				os.RemoveAll(tempDir)
+				return err
+			}
+			totalCopied += copied
+			totalSkipped += len(photoFiles) - copied
+		}
+
+		if err := pp.moveArchivesToDone([]string{archive}); err != nil {
+			pp.logMessage(fmt.Sprintf("Error moving archive: %v", err))
+		}
+		os.RemoveAll(tempDir)
 	}
 
 	pp.logMessage("=== Final ALL_PHOTOS Directory Details ===")
@@ -684,8 +679,8 @@ func (pp *PhotoProcessor) ProcessWithFlags(archiveDir string, archivePaths []str
 	}
 
 	pp.logMessage("Processing complete!")
-	pp.logMessage(fmt.Sprintf("Photos copied: %d", copiedCount))
-	pp.logMessage(fmt.Sprintf("Photos skipped (duplicates): %d", len(photoFiles)-copiedCount))
+	pp.logMessage(fmt.Sprintf("Photos copied: %d", totalCopied))
+	pp.logMessage(fmt.Sprintf("Photos skipped (duplicates): %d", totalSkipped))
 	pp.logMessage("Session completed successfully")
 
 	return nil
@@ -693,26 +688,28 @@ func (pp *PhotoProcessor) ProcessWithFlags(archiveDir string, archivePaths []str
 
 // findArchiveFilesInDir finds supported archive files in a given directory
 func (pp *PhotoProcessor) findArchiveFilesInDir(dir string) ([]string, error) {
+	// Non-recursive on purpose: only the top level of the given directory is
+	// scanned, so archives already moved into done/ are never re-processed.
 	var archives []string
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
 		}
-		if info.IsDir() {
-			return nil
-		}
-		name := strings.ToLower(info.Name())
+		name := strings.ToLower(entry.Name())
 		if strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".tgz") || strings.HasSuffix(name, ".tar") {
-			archives = append(archives, path)
+			archives = append(archives, filepath.Join(dir, entry.Name()))
 		}
-		return nil
-	})
-	return archives, err
+	}
+	return archives, nil
 }
 
 func main() {
 	var photosDir = flag.String("photos-dir", "ALL_PHOTOS", "Directory to store all photos")
-	var archiveDir = flag.String("archive-dir", ".", "Directory to search for archives (default: current directory)")
+	var archiveDir = flag.String("archive-dir", "inbox", "Directory to search for archives (default: ./inbox)")
 	var archivePathsFlag = flag.String("archive-path", "", "Comma-separated list of archive file paths to process (overrides archive-dir if set)")
 	flag.Parse()
 
@@ -725,6 +722,15 @@ func main() {
 
 	fmt.Printf("Script directory: %s\n", scriptDir)
 	fmt.Printf("Photos directory: %s\n", filepath.Join(scriptDir, *photosDir))
+
+	// Make sure the inbox exists so takeouts can simply be dropped in.
+	inboxPath := *archiveDir
+	if !filepath.IsAbs(inboxPath) {
+		inboxPath = filepath.Join(scriptDir, inboxPath)
+	}
+	if err := os.MkdirAll(inboxPath, 0755); err != nil {
+		fmt.Printf("Warning: could not create inbox %s: %v\n", inboxPath, err)
+	}
 
 	// Parse archive paths if provided
 	var archivePaths []string

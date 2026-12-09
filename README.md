@@ -24,3 +24,16 @@
 
 
 
+CGO_ENABLED=0 go build -ldflags -extldflags -static
+
+## Workflow (inbox)
+
+Drop takeout archives into `inbox/` and run:
+
+    ./photo_im_ex_orter
+
+- Scans only the top level of `inbox/` (processed archives in `done/` are never re-scanned).
+- Extracts each archive into its own private temp directory, so identical
+  relative paths in different archives cannot overwrite each other.
+- Copies only files whose MD5 is not already present in `ALL_PHOTOS`.
+- Moves each processed archive to `done/`.
